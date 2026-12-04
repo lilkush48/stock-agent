@@ -123,7 +123,9 @@ def build_prompt(stock: dict) -> str:
     )
 
 
-def analyze_with_gemini(client: genai.Client, stock: dict) -> str:
+def analyze_with_gemini(
+    client: genai.Client, stock: dict, retries_per_model: int = 2
+) -> str:
     """Ask Gemini to evaluate a passing ticker on the Free tier."""
     prompt = build_prompt(stock)
     last_err = None
@@ -131,20 +133,36 @@ def analyze_with_gemini(client: genai.Client, stock: dict) -> str:
     for model_name in [PRIMARY_MODEL, FALLBACK_MODEL]:
         if not model_name:
             continue
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-            )
-            time.sleep(2)
-            return response.text or ""
-        except Exception as exc:
-            last_err = exc
-            print(f"[WARN] Model {model_name} failed for {stock['ticker']}: {exc}", flush=True)
-            time.sleep(2)
+
+        for attempt in range(1, retries_per_model + 1):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                )
+                if model_name != PRIMARY_MODEL:
+                    print(
+                        f"[INFO] {stock['ticker']} analyzed via fallback ({model_name})",
+                        flush=True,
+                    )
+                time.sleep(2)
+                return response.text or ""
+            except Exception as exc:
+                last_err = exc
+                msg = str(exc)
+                is_transient = any(
+                    code in msg
+                    for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED")
+                )
+                print(
+                    f"[WARN] {model_name} attempt {attempt}/{retries_per_model} failed for {stock['ticker']}: {exc}",
+                    flush=True,
+                )
+                if not is_transient or attempt == retries_per_model:
+                    break
+                time.sleep(5 * attempt)  # 5s backoff before retrying the same model
 
     raise RuntimeError(f"All Gemini models failed for {stock['ticker']}: {last_err}")
-
 
 def log_to_sheet(results: list[dict]) -> None:
     """Append each pick, starting price, and Gemini thesis to Google Sheets."""
