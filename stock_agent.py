@@ -125,10 +125,11 @@ def build_prompt(stock: dict) -> str:
 
 def analyze_with_gemini(
     client: genai.Client, stock: dict, retries_per_model: int = 2
-) -> str:
-    """Ask Gemini to evaluate a passing ticker on the Free tier."""
+) -> dict:
+    """Ask Gemini to evaluate a passing ticker with retries, fallback, and status tracking."""
     prompt = build_prompt(stock)
     last_err = None
+    warnings = []
 
     for model_name in [PRIMARY_MODEL, FALLBACK_MODEL]:
         if not model_name:
@@ -140,16 +141,23 @@ def analyze_with_gemini(
                     model=model_name,
                     contents=prompt,
                 )
-                if model_name != PRIMARY_MODEL:
+                used_fallback = model_name != PRIMARY_MODEL
+                if used_fallback:
                     print(
                         f"[INFO] {stock['ticker']} analyzed via fallback ({model_name})",
                         flush=True,
                     )
                 time.sleep(2)
-                return response.text or ""
+                return {
+                    "analysis": response.text or "",
+                    "model_used": model_name,
+                    "used_fallback": used_fallback,
+                    "warnings": warnings,
+                }
             except Exception as exc:
                 last_err = exc
                 msg = str(exc)
+                warnings.append(f"{model_name} (attempt {attempt}/{retries_per_model}): {msg}")
                 is_transient = any(
                     code in msg
                     for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED")
@@ -160,9 +168,10 @@ def analyze_with_gemini(
                 )
                 if not is_transient or attempt == retries_per_model:
                     break
-                time.sleep(5 * attempt)  # 5s backoff before retrying the same model
+                time.sleep(5 * attempt)
 
     raise RuntimeError(f"All Gemini models failed for {stock['ticker']}: {last_err}")
+
 
 def log_to_sheet(results: list[dict]) -> None:
     """Append each pick, starting price, and Gemini thesis to Google Sheets."""
@@ -189,26 +198,49 @@ def log_to_sheet(results: list[dict]) -> None:
 
 
 def send_email(results: list[dict]) -> None:
-    """Send the formatted digest via Gmail SMTP."""
+    """Send the formatted digest via Gmail SMTP, including a model/error run summary."""
     sender = os.environ["EMAIL_USER"]
     password = os.environ["EMAIL_APP_PASSWORD"]
     recipient = os.environ["EMAIL_TO"]
 
     today = datetime.date.today().strftime("%B %d, %Y")
+    total_count = len(results)
+    fallback_count = sum(1 for item in results if item.get("used_fallback"))
+    warning_count = sum(len(item.get("warnings", [])) for item in results)
+
+    ticker_lines = []
+    for item in results:
+        ticker = item["stock"]["ticker"]
+        model_used = item.get("model_used", PRIMARY_MODEL)
+        status_tag = "FALLBACK" if item.get("used_fallback") else "PRIMARY"
+        warn_note = (
+            f" ({len(item['warnings'])} warning(s))" if item.get("warnings") else ""
+        )
+        ticker_lines.append(f"  - {ticker}: {status_tag} [{model_used}]{warn_note}")
+
+    summary_block = (
+        "=== RUN SUMMARY ===\n"
+        f"Candidates Analyzed: {total_count}\n"
+        f"Primary Model ({PRIMARY_MODEL}): {total_count - fallback_count}/{total_count}\n"
+        f"Fallback Used ({FALLBACK_MODEL}): {fallback_count}/{total_count}\n"
+        f"Total API Warnings/Retries: {warning_count}\n"
+        + "\n".join(ticker_lines)
+    )
+
     sections = []
     for item in results:
         s = item["stock"]
         header = (
             f"=== {s['name']} ({s['ticker']}) | ${s['price']} | "
             f"Cap: ${s['market_cap_b']}B | GM: {s['gm_prev_pct']}% -> {s['gm_now_pct']}% | "
-            f"Cash/Debt: {s['cash_to_debt']} ==="
+            f"Cash/Debt: {s['cash_to_debt']} | Model: {item.get('model_used', PRIMARY_MODEL)} ==="
         )
         sections.append(f"{header}\n\n{item['analysis']}")
 
     body = (
         f"Weekly High-Growth Stock Learning Brief ({today})\n"
         f"Remember: Verify all numbers on your brokerage app before making any trade.\n\n"
-        + "\n\n"
+        f"{summary_block}\n\n"
         + ("-" * 60)
         + "\n\n".join([""] + sections)
     )
@@ -240,8 +272,16 @@ def main() -> None:
 
     results = []
     for stock in candidates:
-        analysis = analyze_with_gemini(client, stock)
-        results.append({"stock": stock, "analysis": analysis})
+        res = analyze_with_gemini(client, stock)
+        results.append(
+            {
+                "stock": stock,
+                "analysis": res["analysis"],
+                "model_used": res["model_used"],
+                "used_fallback": res["used_fallback"],
+                "warnings": res["warnings"],
+            }
+        )
 
     print("Stage 3: Logging to Google Sheets and sending email...", flush=True)
     log_to_sheet(results)
