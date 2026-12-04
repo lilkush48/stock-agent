@@ -1,0 +1,235 @@
+import datetime
+import json
+import os
+import smtplib
+import time
+from email.message import EmailMessage
+
+import gspread
+import pandas as pd
+import yfinance as yf
+from google import genai
+from yfinance import EquityQuery
+
+PRIMARY_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+MAX_CANDIDATES = 5
+
+
+def screen_stocks(max_candidates: int = MAX_CANDIDATES) -> list[dict]:
+    """Screen US stocks ($1B-$20B cap, >=25% rev growth, expanding margins, healthy cash/debt)."""
+    query = EquityQuery(
+        "and",
+        [
+            EquityQuery("eq", ["region", "us"]),
+            EquityQuery("btwn", ["intradaymarketcap", 1_000_000_000, 20_000_000_000]),
+            EquityQuery("gte", ["quarterlyrevenuegrowth.quarterly", 25]),
+        ],
+    )
+
+    response = yf.screen(query, size=50, sortField="intradaymarketcap", sortAsc=False)
+    quotes = response.get("quotes", [])
+    candidates = []
+
+    for q in quotes:
+        if len(candidates) >= max_candidates:
+            break
+
+        symbol = q.get("symbol")
+        if not symbol:
+            continue
+
+        try:
+            ticker = yf.Ticker(symbol)
+            info = ticker.info or {}
+            inc = ticker.income_stmt
+
+            total_cash = info.get("totalCash") or 0
+            total_debt = info.get("totalDebt") or 0
+            if total_cash <= 0:
+                continue
+            cash_to_debt = round(total_cash / total_debt, 2) if total_debt > 0 else 999.0
+            if cash_to_debt < 1.0:
+                continue
+
+            if inc is None or inc.empty or len(inc.columns) < 2:
+                continue
+            if "Gross Profit" not in inc.index or "Total Revenue" not in inc.index:
+                continue
+
+            rev_now = inc.loc["Total Revenue"].iloc[0]
+            rev_prev = inc.loc["Total Revenue"].iloc[1]
+            gp_now = inc.loc["Gross Profit"].iloc[0]
+            gp_prev = inc.loc["Gross Profit"].iloc[1]
+
+            if any(pd.isna(v) for v in [rev_now, rev_prev, gp_now, gp_prev]):
+                continue
+            if rev_now <= 0 or rev_prev <= 0:
+                continue
+
+            gm_now = (gp_now / rev_now) * 100
+            gm_prev = (gp_prev / rev_prev) * 100
+            if gm_now <= gm_prev:
+                continue
+
+            price = (
+                info.get("currentPrice")
+                or info.get("regularMarketPrice")
+                or q.get("regularMarketPrice")
+            )
+            market_cap_b = round((info.get("marketCap") or 0) / 1e9, 2)
+            rev_growth_pct = round((info.get("revenueGrowth") or 0.25) * 100, 1)
+
+            candidates.append(
+                {
+                    "ticker": symbol,
+                    "name": info.get("shortName", symbol),
+                    "sector": info.get("sector", "Unknown"),
+                    "price": round(float(price), 2) if price else 0.0,
+                    "market_cap_b": market_cap_b,
+                    "rev_growth_pct": rev_growth_pct,
+                    "gm_prev_pct": round(gm_prev, 1),
+                    "gm_now_pct": round(gm_now, 1),
+                    "cash_to_debt": "No Debt" if cash_to_debt == 999.0 else f"{cash_to_debt}x",
+                }
+            )
+            print(f"[PASS] {symbol} ({info.get('shortName')})", flush=True)
+
+        except Exception as exc:
+            print(f"[SKIP] {symbol}: {exc}", flush=True)
+
+        time.sleep(0.5)
+
+    return candidates
+
+
+def build_prompt(stock: dict) -> str:
+    """Build the research prompt for a qualifying stock."""
+    return (
+        "You are a junior equity research analyst helping a beginner investor learn how to evaluate high-growth stocks.\n"
+        f"Analyze {stock['name']} ({stock['ticker']}) in the {stock['sector']} sector.\n\n"
+        "Verified metrics from Yahoo Finance:\n"
+        f"- Current Price: ${stock['price']}\n"
+        f"- Market Cap: ${stock['market_cap_b']}B\n"
+        f"- Revenue Growth (YoY): ~{stock['rev_growth_pct']}%\n"
+        f"- Gross Margin Trend: {stock['gm_prev_pct']}% -> {stock['gm_now_pct']}% (expanding)\n"
+        f"- Cash-to-Debt Ratio: {stock['cash_to_debt']}\n\n"
+        "Using the verified metrics above and your knowledge of the company and industry, write a concise, plain-English breakdown with these exact 4 sections:\n"
+        "1. The Growth Engine: How does this company make money and why is demand accelerating?\n"
+        "2. The Catalyst: What upcoming event (product launch, industry tailwind, profitability milestone) could make the stock re-rate higher?\n"
+        "3. The Moat: What stops a giant competitor from copying them?\n"
+        '4. The "Kill Switch" (Bear Case): What is the #1 reason this stock could drop 50%?\n\n'
+        "Keep the total response under 300 words."
+    )
+
+
+def analyze_with_gemini(client: genai.Client, stock: dict) -> str:
+    """Ask Gemini to evaluate a passing ticker on the Free tier."""
+    prompt = build_prompt(stock)
+    last_err = None
+
+    for model_name in [PRIMARY_MODEL, FALLBACK_MODEL]:
+        if not model_name:
+            continue
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+            )
+            time.sleep(2)
+            return response.text or ""
+        except Exception as exc:
+            last_err = exc
+            print(f"[WARN] Model {model_name} failed for {stock['ticker']}: {exc}", flush=True)
+            time.sleep(2)
+
+    raise RuntimeError(f"All Gemini models failed for {stock['ticker']}: {last_err}")
+
+
+def log_to_sheet(results: list[dict]) -> None:
+    """Append each pick, starting price, and Gemini thesis to Google Sheets."""
+    creds_dict = json.loads(os.environ["GCP_SERVICE_ACCOUNT_JSON"])
+    gc = gspread.service_account_from_dict(creds_dict)
+    sheet = gc.open_by_key(os.environ["GOOGLE_SHEET_ID"]).sheet1
+
+    today = datetime.date.today().isoformat()
+    for item in results:
+        stock = item["stock"]
+        sheet.append_row(
+            [
+                today,
+                stock["ticker"],
+                stock["name"],
+                stock["price"],
+                stock["market_cap_b"],
+                f"{stock['gm_prev_pct']}% -> {stock['gm_now_pct']}%",
+                stock["cash_to_debt"],
+                item["analysis"],
+            ],
+            table_range="A1",
+        )
+
+
+def send_email(results: list[dict]) -> None:
+    """Send the formatted digest via Gmail SMTP."""
+    sender = os.environ["EMAIL_USER"]
+    password = os.environ["EMAIL_APP_PASSWORD"]
+    recipient = os.environ["EMAIL_TO"]
+
+    today = datetime.date.today().strftime("%B %d, %Y")
+    sections = []
+    for item in results:
+        s = item["stock"]
+        header = (
+            f"=== {s['name']} ({s['ticker']}) | ${s['price']} | "
+            f"Cap: ${s['market_cap_b']}B | GM: {s['gm_prev_pct']}% -> {s['gm_now_pct']}% | "
+            f"Cash/Debt: {s['cash_to_debt']} ==="
+        )
+        sections.append(f"{header}\n\n{item['analysis']}")
+
+    body = (
+        f"Weekly High-Growth Stock Learning Brief ({today})\n"
+        f"Remember: Verify all numbers on your brokerage app before making any trade.\n\n"
+        + "\n\n"
+        + ("-" * 60)
+        + "\n\n".join([""] + sections)
+    )
+
+    msg = EmailMessage()
+    msg["Subject"] = f"Weekly High-Growth Stock Brief — {today}"
+    msg["From"] = sender
+    msg["To"] = recipient
+    msg.set_content(body)
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+        smtp.login(sender, password)
+        smtp.send_message(msg)
+
+
+def main() -> None:
+    print("Stage 1: Screening stocks with yfinance...", flush=True)
+    candidates = screen_stocks()
+    if not candidates:
+        print("No stocks passed all filters this week.", flush=True)
+        return
+
+    print(
+        f"Stage 2: Analyzing {len(candidates)} candidates with Gemini ({PRIMARY_MODEL})...",
+        flush=True,
+    )
+    api_key = os.environ["GEMINI_API_KEY"].strip()
+    client = genai.Client(api_key=api_key)
+
+    results = []
+    for stock in candidates:
+        analysis = analyze_with_gemini(client, stock)
+        results.append({"stock": stock, "analysis": analysis})
+
+    print("Stage 3: Logging to Google Sheets and sending email...", flush=True)
+    log_to_sheet(results)
+    send_email(results)
+    print("Done!", flush=True)
+
+
+if __name__ == "__main__":
+    main()
