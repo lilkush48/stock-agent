@@ -29,6 +29,9 @@ def screen_stocks(max_candidates: int = MAX_CANDIDATES) -> list[dict]:
 
     response = yf.screen(query, size=50, sortField="intradaymarketcap", sortAsc=False)
     quotes = response.get("quotes", [])
+    print(f"Screener returned {len(quotes)} quotes", flush=True)
+    for q in quotes[:10]:
+        print(f"  Quote sample: {q.get('symbol')} | cap={q.get('marketCap')} | revGrowth={q.get('revenueGrowth')}", flush=True)
     candidates = []
 
     for q in quotes:
