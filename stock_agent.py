@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import re
 import smtplib
 import time
 from email.message import EmailMessage
@@ -9,6 +10,7 @@ import gspread
 import pandas as pd
 import yfinance as yf
 from google import genai
+from google.genai import types
 from yfinance import EquityQuery
 
 PRIMARY_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
@@ -65,32 +67,32 @@ def screen_stocks(max_candidates: int = MAX_CANDIDATES) -> list[dict]:
                 stats["cash_debt"] += 1
                 continue
             cash_to_debt = round(total_cash / total_debt, 2) if total_debt > 0 else 999.0
-            if cash_to_debt < 0.5:
+            if cash_to_debt < 0.25:
                 stats["cash_debt"] += 1
                 continue
 
-            inc = ticker.income_stmt
-            if inc is None or inc.empty or len(inc.columns) < 2:
-                stats["no_stmt"] += 1
-                continue
-            if "Gross Profit" not in inc.index or "Total Revenue" not in inc.index:
+            gm_now = None
+            gm_prev = None
+            for stmt in (ticker.income_stmt, ticker.quarterly_income_stmt):
+                if stmt is not None and not stmt.empty and len(stmt.columns) >= 2:
+                    if "Gross Profit" in stmt.index and "Total Revenue" in stmt.index:
+                        rev_now = stmt.loc["Total Revenue"].iloc[0]
+                        rev_prev = stmt.loc["Total Revenue"].iloc[1]
+                        gp_now = stmt.loc["Gross Profit"].iloc[0]
+                        gp_prev = stmt.loc["Gross Profit"].iloc[1]
+                        if (
+                            not any(pd.isna(v) for v in [rev_now, rev_prev, gp_now, gp_prev])
+                            and rev_now > 0
+                            and rev_prev > 0
+                        ):
+                            gm_now = (gp_now / rev_now) * 100
+                            gm_prev = (gp_prev / rev_prev) * 100
+                            break
+
+            if gm_now is None or gm_prev is None:
                 stats["no_stmt"] += 1
                 continue
 
-            rev_now = inc.loc["Total Revenue"].iloc[0]
-            rev_prev = inc.loc["Total Revenue"].iloc[1]
-            gp_now = inc.loc["Gross Profit"].iloc[0]
-            gp_prev = inc.loc["Gross Profit"].iloc[1]
-
-            if any(pd.isna(v) for v in [rev_now, rev_prev, gp_now, gp_prev]):
-                stats["no_stmt"] += 1
-                continue
-            if rev_now <= 0 or rev_prev <= 0:
-                stats["no_stmt"] += 1
-                continue
-
-            gm_now = (gp_now / rev_now) * 100
-            gm_prev = (gp_prev / rev_prev) * 100
             if gm_now <= gm_prev:
                 stats["margin"] += 1
                 continue
@@ -197,16 +199,141 @@ def analyze_with_gemini(
     raise RuntimeError(f"All Gemini models failed for {stock['ticker']}: {last_err}")
 
 
-def log_to_sheet(results: list[dict]) -> None:
-    """Append each pick, starting price, and Gemini thesis to Google Sheets."""
+def build_top_pick_prompt(results: list[dict]) -> str:
+    """Build a single comparison prompt asking Gemini to select the #1 stock."""
+    valid_tickers = [item["stock"]["ticker"] for item in results]
+    blocks = []
+    for item in results:
+        s = item["stock"]
+        blocks.append(
+            f"Ticker: {s['ticker']} | Name: {s['name']} | Sector: {s['sector']} | "
+            f"Price: ${s['price']} | Market Cap: ${s['market_cap_b']}B | "
+            f"Rev Growth: ~{s['rev_growth_pct']}% | "
+            f"Gross Margin: {s['gm_prev_pct']}% -> {s['gm_now_pct']}% | "
+            f"Cash/Debt: {s['cash_to_debt']}\n"
+            f"Analysis:\n{item['analysis']}"
+        )
+
+    candidates_text = "\n\n---\n\n".join(blocks)
+    return (
+        "You are a senior equity research analyst advising a beginner high-growth investor.\n"
+        f"Compare ALL {len(results)} qualifying stocks below and select the SINGLE strongest top pick "
+        f"from this exact list of tickers: {', '.join(valid_tickers)}.\n\n"
+        f"{candidates_text}\n\n"
+        "Respond ONLY with valid JSON using these exact keys:\n"
+        "{\n"
+        '  "top_ticker": "<EXACT_TICKER_FROM_LIST>",\n'
+        '  "reason": "<Plain-English explanation (under 200 words) of why this stock beats the other candidates on growth quality, catalyst, moat, and risk/reward.>"\n'
+        "}"
+    )
+
+
+def pick_top_choice(
+    client: genai.Client, results: list[dict], retries_per_model: int = 2
+) -> dict:
+    """Make one Gemini request comparing all passing stocks to choose the #1 pick."""
+    prompt = build_top_pick_prompt(results)
+    valid_tickers = {item["stock"]["ticker"].upper(): item["stock"] for item in results}
+    last_err = None
+    warnings = []
+
+    for model_name in [PRIMARY_MODEL, FALLBACK_MODEL]:
+        if not model_name:
+            continue
+
+        for attempt in range(1, retries_per_model + 1):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                    ),
+                )
+                raw_text = (response.text or "").strip()
+                cleaned = re.sub(
+                    r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE
+                ).strip()
+                parsed = json.loads(cleaned)
+
+                chosen = str(parsed.get("top_ticker", "")).strip().upper()
+                reason = str(parsed.get("reason", "")).strip()
+
+                if chosen not in valid_tickers:
+                    matched = next(
+                        (
+                            t
+                            for t in valid_tickers
+                            if re.search(rf"\b{re.escape(t)}\b", raw_text.upper())
+                        ),
+                        None,
+                    )
+                    chosen = matched or results[0]["stock"]["ticker"].upper()
+                if not reason:
+                    reason = raw_text
+
+                used_fallback = model_name != PRIMARY_MODEL
+                if used_fallback:
+                    print(
+                        f"[INFO] Top pick selected via fallback ({model_name})",
+                        flush=True,
+                    )
+                print(
+                    f"[TOP PICK] {chosen} ({valid_tickers[chosen]['name']})",
+                    flush=True,
+                )
+                time.sleep(2)
+                return {
+                    "ticker": chosen,
+                    "stock": valid_tickers[chosen],
+                    "reason": reason,
+                    "model_used": model_name,
+                    "used_fallback": used_fallback,
+                    "warnings": warnings,
+                }
+            except Exception as exc:
+                last_err = exc
+                msg = str(exc)
+                warnings.append(
+                    f"{model_name} (attempt {attempt}/{retries_per_model}): {msg}"
+                )
+                is_transient = any(
+                    code in msg
+                    for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED")
+                )
+                print(
+                    f"[WARN] Top pick {model_name} attempt {attempt}/{retries_per_model} failed: {exc}",
+                    flush=True,
+                )
+                if not is_transient or attempt == retries_per_model:
+                    break
+                time.sleep(5 * attempt)
+
+    raise RuntimeError(f"All Gemini models failed when selecting top pick: {last_err}")
+
+
+def log_to_sheet(results: list[dict], top_pick: dict | None = None) -> None:
+    """Append each pick to Google Sheets and highlight Gemini's top choice in yellow."""
     creds_dict = json.loads(os.environ["GCP_SERVICE_ACCOUNT_JSON"])
     gc = gspread.service_account_from_dict(creds_dict)
     sheet = gc.open_by_key(os.environ["GOOGLE_SHEET_ID"]).sheet1
 
+    headers = sheet.row_values(1)
+    if len(headers) < 10:
+        sheet.update(
+            range_name="I1:J1",
+            values=[["Top Pick", "Top Pick Reason"]],
+        )
+
     today = datetime.date.today().isoformat()
+    top_ticker = (top_pick or {}).get("ticker", "").upper()
+    top_reason = (top_pick or {}).get("reason", "")
+
     for item in results:
         stock = item["stock"]
-        sheet.append_row(
+        is_top = stock["ticker"].upper() == top_ticker
+
+        resp = sheet.append_row(
             [
                 today,
                 stock["ticker"],
@@ -216,13 +343,29 @@ def log_to_sheet(results: list[dict]) -> None:
                 f"{stock['gm_prev_pct']}% -> {stock['gm_now_pct']}%",
                 stock["cash_to_debt"],
                 item["analysis"],
-            ],
-            table_range="A1",
+                "TOP PICK" if is_top else "",
+                top_reason if is_top else "",
+            ]
+        )
+
+        updated_range = resp.get("updates", {}).get("updatedRange", "")
+        cell_range = updated_range.split("!")[-1]
+        match = re.search(r"[A-Z]+(\d+)", cell_range)
+        row_num = int(match.group(1)) if match else len(sheet.get_all_values())
+
+        bg_color = (
+            {"red": 1.0, "green": 0.95, "blue": 0.6}
+            if is_top
+            else {"red": 1.0, "green": 1.0, "blue": 1.0}
+        )
+        sheet.format(
+            f"A{row_num}:J{row_num}",
+            {"backgroundColor": bg_color},
         )
 
 
-def send_email(results: list[dict]) -> None:
-    """Send the formatted digest via Gmail SMTP, including a model/error run summary."""
+def send_email(results: list[dict], top_pick: dict | None = None) -> None:
+    """Send the formatted digest via Gmail SMTP, including run summary and Gemini's top pick."""
     sender = os.environ["EMAIL_USER"]
     password = os.environ["EMAIL_APP_PASSWORD"]
     recipient = os.environ["EMAIL_TO"]
@@ -231,6 +374,8 @@ def send_email(results: list[dict]) -> None:
     total_count = len(results)
     fallback_count = sum(1 for item in results if item.get("used_fallback"))
     warning_count = sum(len(item.get("warnings", [])) for item in results)
+    if top_pick:
+        warning_count += len(top_pick.get("warnings", []))
 
     ticker_lines = []
     for item in results:
@@ -242,6 +387,18 @@ def send_email(results: list[dict]) -> None:
         )
         ticker_lines.append(f"  - {ticker}: {status_tag} [{model_used}]{warn_note}")
 
+    if top_pick:
+        tp_status = "FALLBACK" if top_pick.get("used_fallback") else "PRIMARY"
+        tp_model = top_pick.get("model_used", PRIMARY_MODEL)
+        tp_warn = (
+            f" ({len(top_pick['warnings'])} warning(s))"
+            if top_pick.get("warnings")
+            else ""
+        )
+        ticker_lines.append(
+            f"  - TOP PICK ({top_pick['ticker']}): {tp_status} [{tp_model}]{tp_warn}"
+        )
+
     summary_block = (
         "=== RUN SUMMARY ===\n"
         f"Candidates Analyzed: {total_count}\n"
@@ -251,11 +408,26 @@ def send_email(results: list[dict]) -> None:
         + "\n".join(ticker_lines)
     )
 
+    top_pick_block = ""
+    top_ticker = ""
+    if top_pick:
+        ts = top_pick["stock"]
+        top_ticker = top_pick["ticker"].upper()
+        top_pick_block = (
+            "\n\n=== GEMINI'S TOP PICK THIS WEEK ===\n"
+            f"Winner: {ts['name']} ({ts['ticker']}) | ${ts['price']} | "
+            f"Cap: ${ts['market_cap_b']}B | GM: {ts['gm_prev_pct']}% -> {ts['gm_now_pct']}% | "
+            f"Cash/Debt: {ts['cash_to_debt']}\n\n"
+            f"Why {ts['ticker']} Stands Out:\n"
+            f"{top_pick['reason']}"
+        )
+
     sections = []
     for item in results:
         s = item["stock"]
+        star_tag = " ★ TOP PICK ★" if s["ticker"].upper() == top_ticker else ""
         header = (
-            f"=== {s['name']} ({s['ticker']}) | ${s['price']} | "
+            f"=== {s['name']} ({s['ticker']}){star_tag} | ${s['price']} | "
             f"Cap: ${s['market_cap_b']}B | GM: {s['gm_prev_pct']}% -> {s['gm_now_pct']}% | "
             f"Cash/Debt: {s['cash_to_debt']} | Model: {item.get('model_used', PRIMARY_MODEL)} ==="
         )
@@ -264,7 +436,8 @@ def send_email(results: list[dict]) -> None:
     body = (
         f"Weekly High-Growth Stock Learning Brief ({today})\n"
         f"Remember: Verify all numbers on your brokerage app before making any trade.\n\n"
-        f"{summary_block}\n\n"
+        f"{summary_block}"
+        f"{top_pick_block}\n\n"
         + ("-" * 60)
         + "\n\n".join([""] + sections)
     )
@@ -307,9 +480,12 @@ def main() -> None:
             }
         )
 
+    print("Stage 2B: Selecting Gemini's top pick across all candidates...", flush=True)
+    top_pick = pick_top_choice(client, results)
+
     print("Stage 3: Logging to Google Sheets and sending email...", flush=True)
-    log_to_sheet(results)
-    send_email(results)
+    log_to_sheet(results, top_pick)
+    send_email(results, top_pick)
     print("Done!", flush=True)
 
 
