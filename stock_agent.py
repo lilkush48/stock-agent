@@ -18,8 +18,42 @@ FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
 MAX_CANDIDATES = 5
 
 
+def _extract_margin_trend(ticker: yf.Ticker, info: dict) -> tuple[float | None, float | None, str]:
+    """Return (prev_margin_pct, now_margin_pct, metric_label) from statements or info."""
+    for stmt in (ticker.income_stmt, ticker.quarterly_income_stmt):
+        if stmt is None or stmt.empty or "Total Revenue" not in stmt.index:
+            continue
+
+        for metric_row, label in (("Gross Profit", "GM"), ("Operating Income", "OM")):
+            if metric_row not in stmt.index:
+                continue
+
+            sub = stmt.loc[["Total Revenue", metric_row]].dropna(axis=1)
+            if sub.shape[1] < 2:
+                continue
+
+            rev_now = float(sub.loc["Total Revenue"].iloc[0])
+            rev_prev = float(sub.loc["Total Revenue"].iloc[1])
+            val_now = float(sub.loc[metric_row].iloc[0])
+            val_prev = float(sub.loc[metric_row].iloc[1])
+
+            if rev_now > 0 and rev_prev > 0:
+                return (
+                    round((val_prev / rev_prev) * 100, 1),
+                    round((val_now / rev_now) * 100, 1),
+                    label,
+                )
+
+    raw_gm = info.get("grossMargins")
+    if raw_gm is not None and raw_gm > 0.20:
+        gm_pct = round(float(raw_gm) * 100, 1)
+        return gm_pct, gm_pct, "GM (TTM)"
+
+    return None, None, ""
+
+
 def screen_stocks(max_candidates: int = MAX_CANDIDATES) -> list[dict]:
-    """Screen US stocks ($1B-$20B cap, >=20% rev growth, expanding margins, healthy cash/debt)."""
+    """Screen US stocks ($1B-$20B cap, >=20% rev growth, healthy margins & cash/debt)."""
     query = EquityQuery(
         "and",
         [
@@ -71,29 +105,12 @@ def screen_stocks(max_candidates: int = MAX_CANDIDATES) -> list[dict]:
                 stats["cash_debt"] += 1
                 continue
 
-            gm_now = None
-            gm_prev = None
-            for stmt in (ticker.income_stmt, ticker.quarterly_income_stmt):
-                if stmt is not None and not stmt.empty and len(stmt.columns) >= 2:
-                    if "Gross Profit" in stmt.index and "Total Revenue" in stmt.index:
-                        rev_now = stmt.loc["Total Revenue"].iloc[0]
-                        rev_prev = stmt.loc["Total Revenue"].iloc[1]
-                        gp_now = stmt.loc["Gross Profit"].iloc[0]
-                        gp_prev = stmt.loc["Gross Profit"].iloc[1]
-                        if (
-                            not any(pd.isna(v) for v in [rev_now, rev_prev, gp_now, gp_prev])
-                            and rev_now > 0
-                            and rev_prev > 0
-                        ):
-                            gm_now = (gp_now / rev_now) * 100
-                            gm_prev = (gp_prev / rev_prev) * 100
-                            break
-
+            gm_prev, gm_now, margin_label = _extract_margin_trend(ticker, info)
             if gm_now is None or gm_prev is None:
                 stats["no_stmt"] += 1
                 continue
 
-            if gm_now <= gm_prev:
+            if margin_label != "GM (TTM)" and gm_now <= gm_prev:
                 stats["margin"] += 1
                 continue
 
@@ -113,8 +130,9 @@ def screen_stocks(max_candidates: int = MAX_CANDIDATES) -> list[dict]:
                     "price": round(float(price), 2) if price else 0.0,
                     "market_cap_b": market_cap_b,
                     "rev_growth_pct": rev_growth_pct,
-                    "gm_prev_pct": round(gm_prev, 1),
-                    "gm_now_pct": round(gm_now, 1),
+                    "gm_prev_pct": gm_prev,
+                    "gm_now_pct": gm_now,
+                    "margin_label": margin_label,
                     "cash_to_debt": "No Debt" if cash_to_debt == 999.0 else f"{cash_to_debt}x",
                 }
             )
@@ -131,6 +149,11 @@ def screen_stocks(max_candidates: int = MAX_CANDIDATES) -> list[dict]:
 
 def build_prompt(stock: dict) -> str:
     """Build the research prompt for a qualifying stock."""
+    margin_line = (
+        f"- Gross Margin (TTM): {stock['gm_now_pct']}%\n"
+        if stock.get("margin_label") == "GM (TTM)"
+        else f"- {stock.get('margin_label', 'Gross Margin')} Trend: {stock['gm_prev_pct']}% -> {stock['gm_now_pct']}% (expanding)\n"
+    )
     return (
         "You are a junior equity research analyst helping a beginner investor learn how to evaluate high-growth stocks.\n"
         f"Analyze {stock['name']} ({stock['ticker']}) in the {stock['sector']} sector.\n\n"
@@ -138,7 +161,7 @@ def build_prompt(stock: dict) -> str:
         f"- Current Price: ${stock['price']}\n"
         f"- Market Cap: ${stock['market_cap_b']}B\n"
         f"- Revenue Growth (YoY): ~{stock['rev_growth_pct']}%\n"
-        f"- Gross Margin Trend: {stock['gm_prev_pct']}% -> {stock['gm_now_pct']}% (expanding)\n"
+        f"{margin_line}"
         f"- Cash-to-Debt Ratio: {stock['cash_to_debt']}\n\n"
         "Using the verified metrics above and your knowledge of the company and industry, write a concise, plain-English breakdown with these exact 4 sections:\n"
         "1. The Growth Engine: How does this company make money and why is demand accelerating?\n"
@@ -209,7 +232,7 @@ def build_top_pick_prompt(results: list[dict]) -> str:
             f"Ticker: {s['ticker']} | Name: {s['name']} | Sector: {s['sector']} | "
             f"Price: ${s['price']} | Market Cap: ${s['market_cap_b']}B | "
             f"Rev Growth: ~{s['rev_growth_pct']}% | "
-            f"Gross Margin: {s['gm_prev_pct']}% -> {s['gm_now_pct']}% | "
+            f"Margin ({s.get('margin_label', 'GM')}): {s['gm_prev_pct']}% -> {s['gm_now_pct']}% | "
             f"Cash/Debt: {s['cash_to_debt']}\n"
             f"Analysis:\n{item['analysis']}"
         )
