@@ -17,47 +17,64 @@ MAX_CANDIDATES = 5
 
 
 def screen_stocks(max_candidates: int = MAX_CANDIDATES) -> list[dict]:
-    """Screen US stocks ($1B-$20B cap, >=25% rev growth, expanding margins, healthy cash/debt)."""
+    """Screen US stocks ($1B-$20B cap, >=20% rev growth, expanding margins, healthy cash/debt)."""
     query = EquityQuery(
         "and",
         [
             EquityQuery("eq", ["region", "us"]),
             EquityQuery("btwn", ["intradaymarketcap", 1_000_000_000, 20_000_000_000]),
-            EquityQuery("gte", ["quarterlyrevenuegrowth.quarterly", 25]),
+            EquityQuery("gte", ["quarterlyrevenuegrowth.quarterly", 20]),
         ],
     )
 
     response = yf.screen(query, size=250, sortField="intradaymarketcap", sortAsc=False)
     quotes = response.get("quotes", [])
-
-    for q in quotes[:10]:
-        print(f"  Quote sample: {q.get('symbol')} | cap={q.get('marketCap')} | revGrowth={q.get('revenueGrowth')}", flush=True)
+    stats = {
+        "quotes": len(quotes),
+        "otc_skipped": 0,
+        "empty_info": 0,
+        "cash_debt": 0,
+        "no_stmt": 0,
+        "margin": 0,
+    }
     candidates = []
+    seen_tickers = set()
 
     for q in quotes:
         if len(candidates) >= max_candidates:
             break
 
         symbol = q.get("symbol")
-        if not symbol or (len(symbol) == 5 and symbol.endswith(("F", "Y"))):
+        if not symbol or symbol in seen_tickers:
             continue
+        if len(symbol) == 5 and symbol.endswith(("F", "Y")):
+            stats["otc_skipped"] += 1
+            continue
+        seen_tickers.add(symbol)
 
         try:
             ticker = yf.Ticker(symbol)
             info = ticker.info or {}
-            inc = ticker.income_stmt
+            if not info:
+                stats["empty_info"] += 1
+                continue
 
             total_cash = info.get("totalCash") or 0
             total_debt = info.get("totalDebt") or 0
             if total_cash <= 0:
+                stats["cash_debt"] += 1
                 continue
             cash_to_debt = round(total_cash / total_debt, 2) if total_debt > 0 else 999.0
-            if cash_to_debt < 1.0:
+            if cash_to_debt < 0.5:
+                stats["cash_debt"] += 1
                 continue
 
+            inc = ticker.income_stmt
             if inc is None or inc.empty or len(inc.columns) < 2:
+                stats["no_stmt"] += 1
                 continue
             if "Gross Profit" not in inc.index or "Total Revenue" not in inc.index:
+                stats["no_stmt"] += 1
                 continue
 
             rev_now = inc.loc["Total Revenue"].iloc[0]
@@ -66,13 +83,16 @@ def screen_stocks(max_candidates: int = MAX_CANDIDATES) -> list[dict]:
             gp_prev = inc.loc["Gross Profit"].iloc[1]
 
             if any(pd.isna(v) for v in [rev_now, rev_prev, gp_now, gp_prev]):
+                stats["no_stmt"] += 1
                 continue
             if rev_now <= 0 or rev_prev <= 0:
+                stats["no_stmt"] += 1
                 continue
 
             gm_now = (gp_now / rev_now) * 100
             gm_prev = (gp_prev / rev_prev) * 100
             if gm_now <= gm_prev:
+                stats["margin"] += 1
                 continue
 
             price = (
@@ -81,7 +101,7 @@ def screen_stocks(max_candidates: int = MAX_CANDIDATES) -> list[dict]:
                 or q.get("regularMarketPrice")
             )
             market_cap_b = round((info.get("marketCap") or 0) / 1e9, 2)
-            rev_growth_pct = round((info.get("revenueGrowth") or 0.25) * 100, 1)
+            rev_growth_pct = round((info.get("revenueGrowth") or 0.20) * 100, 1)
 
             candidates.append(
                 {
@@ -100,9 +120,10 @@ def screen_stocks(max_candidates: int = MAX_CANDIDATES) -> list[dict]:
 
         except Exception as exc:
             print(f"[SKIP] {symbol}: {exc}", flush=True)
+        finally:
+            time.sleep(0.5)
 
-        time.sleep(0.5)
-
+    print(f"[DEBUG] Screen summary: {stats}", flush=True)
     return candidates
 
 
